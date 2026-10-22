@@ -334,7 +334,14 @@ pub async fn query_ntp_ms(host: &str, timeout: Duration) -> Result<i64, String> 
         .map_err(|error| format!("failed to connect to {address}: {error}"))?;
 
     let mut packet = [0_u8; 48];
-    packet[0] = 0x1B;
+    packet[0] = 0x23;
+    let cookie = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1_u64, |duration| {
+            u64::try_from(duration.as_nanos()).unwrap_or(duration.as_secs())
+        })
+        .to_be_bytes();
+    packet[40..48].copy_from_slice(&cookie);
     socket
         .send(&packet)
         .await
@@ -345,6 +352,16 @@ pub async fn query_ntp_ms(host: &str, timeout: Duration) -> Result<i64, String> 
         .map_err(|error| format!("failed to receive SNTP response: {error}"))?;
     if received < 48 {
         return Err("SNTP response too short".to_owned());
+    }
+    let mode = packet[0] & 0x07;
+    let version = (packet[0] >> 3) & 0x07;
+    let leap = packet[0] >> 6;
+    let stratum = packet[1];
+    if mode != 4 || !(1..=4).contains(&version) || leap == 3 || !(1..=15).contains(&stratum) {
+        return Err("SNTP response failed header validation".to_owned());
+    }
+    if packet[24..32] != cookie {
+        return Err("SNTP response did not echo the request timestamp".to_owned());
     }
 
     let seconds = u64::from(u32::from_be_bytes([

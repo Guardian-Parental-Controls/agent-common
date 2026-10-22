@@ -139,6 +139,11 @@ pub async fn run_reconnect_loop<R: AgentRuntime>(
         let system_hostname = get_system_hostname();
 
         println!("Connecting to server: {server_url}");
+        if let Err(error) = validate_control_url(&server_url) {
+            eprintln!("{error}. Retrying...");
+            sleep(Duration::from_secs(5)).await;
+            continue;
+        }
 
         match connect_async(&server_url).await {
             Ok((mut ws_stream, _)) => {
@@ -362,6 +367,33 @@ enum HandshakeResult {
     Failed,
 }
 
+pub fn validate_control_url(server_url: &str) -> Result<(), String> {
+    let Some((scheme, remainder)) = server_url.split_once("://") else {
+        return Err(format!("refusing control URL without a scheme: {server_url}"));
+    };
+    let authority = remainder.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = if let Some(host) = hostport.strip_prefix('[') {
+        host.split_once(']')
+            .map(|(host, _)| host)
+            .unwrap_or(host)
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1";
+    match scheme {
+        "wss" | "https" => Ok(()),
+        "ws" | "http" if loopback => Ok(()),
+        "ws" | "http" => Err(
+            "plain ws:// and http:// control URLs are allowed only for loopback development"
+                .to_string(),
+        ),
+        _ => Err(format!("unsupported control URL scheme: {scheme}")),
+    }
+}
+
 async fn complete_handshake<S, R>(
     ws_stream: &mut S,
     config: &AgentConfig,
@@ -375,6 +407,7 @@ where
         + Unpin,
     R: AgentRuntime,
 {
+    let mut challenge_answered = false;
     while let Some(msg_result) = ws_stream.next().await {
         match msg_result {
             Ok(Message::Text(text)) => match serde_json::from_str::<ServerMessage>(&text) {
@@ -409,6 +442,7 @@ where
                     if send_json(ws_stream, &register_msg).await.is_err() {
                         return HandshakeResult::Failed;
                     }
+                    challenge_answered = true;
                 }
                 Ok(ServerMessage::AuthResult {
                     success,
@@ -421,6 +455,10 @@ where
                     ..
                 }) => {
                     println!("Handshake result: success = {success}, message = {message}");
+                    if success && !challenge_answered {
+                        eprintln!("rejecting authentication result that did not follow a challenge");
+                        return HandshakeResult::Failed;
+                    }
                     if success {
                         if update_available {
                             maybe_apply_update(
@@ -476,7 +514,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::build_alert_message;
+    use super::{build_alert_message, validate_control_url};
     use crate::protocol::ClientMessage;
 
     #[test]
@@ -500,5 +538,15 @@ mod tests {
             }
             other => panic!("unexpected message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn control_urls_require_tls_except_for_loopback() {
+        assert!(validate_control_url("wss://guardian.example/ws").is_ok());
+        assert!(validate_control_url("ws://localhost:5000/ws").is_ok());
+        assert!(validate_control_url("ws://127.0.0.1:5000/ws").is_ok());
+        assert!(validate_control_url("ws://[::1]/ws").is_ok());
+        assert!(validate_control_url("ws://guardian.example/ws").is_err());
+        assert!(validate_control_url("http://10.0.0.8:5000").is_err());
     }
 }

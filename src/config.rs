@@ -10,41 +10,40 @@ use crate::protocol::AgentConfig;
 pub fn get_config_path() -> String {
     #[cfg(target_os = "windows")]
     {
-        let primary_dir = r"C:\ProgramData\Guardian";
-        let primary_path = format!("{primary_dir}\\config.json");
-        let fallback_path = "config.json";
-
-        if Path::new(&primary_path).exists() {
-            primary_path
-        } else if Path::new(fallback_path).exists() {
-            fallback_path.to_string()
-        } else if fs::create_dir_all(primary_dir).is_ok() {
-            primary_path
-        } else {
-            fallback_path.to_string()
-        }
+        r"C:\ProgramData\Guardian\config.json".to_string()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let primary_dir = "/etc/guardian-agent";
-        let primary_path = format!("{primary_dir}/config.json");
-        let fallback_path = "config.json";
+        "/etc/guardian-agent/config.json".to_string()
+    }
+}
 
-        if Path::new(&primary_path).exists() {
-            primary_path
-        } else if Path::new(fallback_path).exists() {
-            fallback_path.to_string()
-        } else if fs::create_dir_all(primary_dir).is_ok() {
-            primary_path
-        } else {
-            fallback_path.to_string()
+fn prepare_config_parent(path: &str) -> Result<(), String> {
+    let config_path = Path::new(path);
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
+    if config_path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(format!("refusing to use symlink config at {path}"));
+    }
+    Ok(())
 }
 
 pub fn load_or_create_config() -> AgentConfig {
     let config_path = get_config_path();
     println!("Loading config from: {config_path}");
+    if let Err(error) = prepare_config_parent(&config_path) {
+        eprintln!("Warning: {error}");
+    }
 
     let mut config = fs::read_to_string(&config_path)
         .ok()
@@ -70,10 +69,25 @@ pub fn load_or_create_config() -> AgentConfig {
 
 pub fn save_config(config: &AgentConfig) {
     let config_path = get_config_path();
+    if let Err(error) = prepare_config_parent(&config_path) {
+        eprintln!("Warning: {error}");
+        return;
+    }
     match serde_json::to_string_pretty(config) {
         Ok(serialized) => {
             if let Err(error) = fs::write(&config_path, serialized) {
                 eprintln!("Warning: Failed to save config to {config_path}: {error}");
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(error) = fs::set_permissions(
+                    &config_path,
+                    fs::Permissions::from_mode(0o600),
+                ) {
+                    eprintln!("Warning: Failed to restrict permissions on {config_path}: {error}");
+                }
             }
         }
         Err(error) => eprintln!("Warning: Failed to serialize config: {error}"),
@@ -85,8 +99,16 @@ pub fn clear_agent_enrollment() -> Result<(), String> {
     config.agent_token = None;
     let serialized = serde_json::to_string_pretty(&config)
         .map_err(|error| format!("Failed to serialize config: {error}"))?;
-    fs::write(get_config_path(), serialized)
+    let config_path = get_config_path();
+    prepare_config_parent(&config_path)?;
+    fs::write(&config_path, serialized)
         .map_err(|error| format!("Failed to write config: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("Failed to restrict config permissions: {error}"))?;
+    }
     Ok(())
 }
 
