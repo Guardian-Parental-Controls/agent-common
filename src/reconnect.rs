@@ -374,9 +374,7 @@ pub fn validate_control_url(server_url: &str) -> Result<(), String> {
     let authority = remainder.split(['/', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     let host = if let Some(host) = hostport.strip_prefix('[') {
-        host.split_once(']')
-            .map(|(host, _)| host)
-            .unwrap_or(host)
+        host.split_once(']').map_or(host, |(host, _)| host)
     } else {
         hostport.split(':').next().unwrap_or("")
     };
